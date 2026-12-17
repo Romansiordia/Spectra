@@ -252,12 +252,13 @@ const Pca3DPlot: React.FC<Pca3DPlotProps> = ({
 
     const project = (p: Vec3) => {
         const r = rotatePoint(p, camera.yaw, camera.pitch);
-        const cameraDist = 4.5;
-        const focal = Math.min(dimensions.width, dimensions.height) * 0.36 * camera.zoom;
+        // Perspectiva científica suave (evita deformar la nube o inflar los puntos del frente al rotar)
+        const cameraDist = 11.5;
+        const focal = Math.min(dimensions.width, dimensions.height) * 0.305 * camera.zoom;
         const persp = cameraDist / (cameraDist - r.z);
         return {
             sx: dimensions.width / 2 + r.x * focal * persp,
-            sy: dimensions.height / 2 + 8 - r.y * focal * persp,
+            sy: dimensions.height / 2 + 4 - r.y * focal * persp,
             depth: r.z,
             persp
         };
@@ -392,6 +393,26 @@ const Pca3DPlot: React.FC<Pca3DPlotProps> = ({
 
         return { xEdge, yEdge, zEdge };
     }, [backFaces, camera.yaw, camera.pitch, camera.zoom, dimensions]);
+
+    // Aristas frontales tenues del cubo para cerrar visualmente el volumen 3D sin tapar puntos
+    const frontEdges = useMemo(() => {
+        const backIds = new Set(backFaces.map(f => f.id));
+        const edges: { start: Vec3; end: Vec3; adjFaces: [string, string] }[] = [
+            { start: { x: -1, y: -1, z: -1 }, end: { x: 1, y: -1, z: -1 }, adjFaces: ['y-neg', 'z-neg'] },
+            { start: { x: -1, y: -1, z: 1 }, end: { x: 1, y: -1, z: 1 }, adjFaces: ['y-neg', 'z-pos'] },
+            { start: { x: -1, y: 1, z: -1 }, end: { x: 1, y: 1, z: -1 }, adjFaces: ['y-pos', 'z-neg'] },
+            { start: { x: -1, y: 1, z: 1 }, end: { x: 1, y: 1, z: 1 }, adjFaces: ['y-pos', 'z-pos'] },
+            { start: { x: -1, y: -1, z: -1 }, end: { x: -1, y: 1, z: -1 }, adjFaces: ['x-neg', 'z-neg'] },
+            { start: { x: -1, y: -1, z: 1 }, end: { x: -1, y: 1, z: 1 }, adjFaces: ['x-neg', 'z-pos'] },
+            { start: { x: 1, y: -1, z: -1 }, end: { x: 1, y: 1, z: -1 }, adjFaces: ['x-pos', 'z-neg'] },
+            { start: { x: 1, y: -1, z: 1 }, end: { x: 1, y: 1, z: 1 }, adjFaces: ['x-pos', 'z-pos'] },
+            { start: { x: -1, y: -1, z: -1 }, end: { x: -1, y: -1, z: 1 }, adjFaces: ['x-neg', 'y-neg'] },
+            { start: { x: 1, y: -1, z: -1 }, end: { x: 1, y: -1, z: 1 }, adjFaces: ['x-pos', 'y-neg'] },
+            { start: { x: -1, y: 1, z: -1 }, end: { x: -1, y: 1, z: 1 }, adjFaces: ['x-neg', 'y-pos'] },
+            { start: { x: 1, y: 1, z: -1 }, end: { x: 1, y: 1, z: 1 }, adjFaces: ['x-pos', 'y-pos'] }
+        ];
+        return edges.filter(e => !backIds.has(e.adjFaces[0]) && !backIds.has(e.adjFaces[1]));
+    }, [backFaces]);
 
     // Puntos ordenados por profundidad (de atrás hacia adelante)
     const projectedPoints = useMemo(() => {
@@ -561,11 +582,19 @@ const Pca3DPlot: React.FC<Pca3DPlotProps> = ({
 
         const midX = (pStart.sx + pEnd.sx) / 2;
         const midY = (pStart.sy + pEnd.sy) / 2;
-        let outX = midX - centerProj.sx;
-        let outY = midY - centerProj.sy;
-        const outLen = Math.hypot(outX, outY) || 1;
-        outX /= outLen;
-        outY /= outLen;
+        const edgeDx = pEnd.sx - pStart.sx;
+        const edgeDy = pEnd.sy - pStart.sy;
+        const edgeLen = Math.hypot(edgeDx, edgeDy) || 1;
+
+        // Normal perpendicular a la arista apuntando hacia afuera del centro del cubo
+        let outX = -edgeDy / edgeLen;
+        let outY = edgeDx / edgeLen;
+        const radialX = midX - centerProj.sx;
+        const radialY = midY - centerProj.sy;
+        if (outX * radialX + outY * radialY < 0) {
+            outX = -outX;
+            outY = -outY;
+        }
 
         const ticks = axisBounds.ticks.map(val => {
             const n = normCoord(val, axisBounds);
@@ -578,8 +607,8 @@ const Pca3DPlot: React.FC<Pca3DPlotProps> = ({
             return { val, sx: pt.sx, sy: pt.sy };
         });
 
-        const labelDist = axis === 'y' ? 42 : 34;
-        const angleRad = Math.atan2(pEnd.sy - pStart.sy, pEnd.sx - pStart.sx);
+        const labelDist = axis === 'y' ? 46 : 40;
+        const angleRad = Math.atan2(edgeDy, edgeDx);
         let angleDeg = (angleRad * 180) / Math.PI;
         if (angleDeg > 90) angleDeg -= 180;
         if (angleDeg < -90) angleDeg += 180;
@@ -599,14 +628,14 @@ const Pca3DPlot: React.FC<Pca3DPlotProps> = ({
                         <line
                             x1={t.sx}
                             y1={t.sy}
-                            x2={t.sx + outX * 5}
-                            y2={t.sy + outY * 5}
+                            x2={t.sx + outX * 4.5}
+                            y2={t.sy + outY * 4.5}
                             stroke="#64748b"
                             strokeWidth={1}
                         />
                         <text
-                            x={t.sx + outX * 13}
-                            y={t.sy + outY * 13 + 3}
+                            x={t.sx + outX * 11}
+                            y={t.sy + outY * 11 + 3}
                             textAnchor={outX > 0.35 ? 'start' : outX < -0.35 ? 'end' : 'middle'}
                             fill="#94a3b8"
                             fontSize={10}
@@ -877,24 +906,43 @@ const Pca3DPlot: React.FC<Pca3DPlotProps> = ({
                     );
                 })}
 
-                {/* Nube de Puntos 3D ordenada por profundidad */}
-                {projectedPoints.map(({ pt, sx, sy, persp }) => {
+                {/* Nube de Puntos 3D ordenada por profundidad (tamaño adaptativo para evitar solapamiento) */}
+                {projectedPoints.map(({ pt, sx, sy, persp }, idx) => {
                     const isSelected = pt.id === selectedId;
                     const isHover = hovered?.point.id === pt.id;
-                    const baseRadius = isSelected ? 7.5 : (pt.isOutlier ? 5.8 : 4.6);
-                    const r = Math.max(3, Math.min(10, baseRadius * (0.6 + persp * 0.4)));
-                    const depthOpacity = pt.active ? Math.max(0.75, Math.min(1, 0.55 + persp * 0.45)) : 0.45;
+                    const nPts = projectedPoints.length;
+                    const densityScale = nPts >= 400 ? 0.56 : nPts >= 180 ? 0.68 : 0.85;
+                    const baseRadius = isSelected ? 6.2 : (pt.isOutlier ? 4.4 * densityScale : 3.8 * densityScale);
+                    const depthFactor = 0.82 + (persp - 0.85) * 0.45;
+                    const r = Math.max(2.1, Math.min(7.5, baseRadius * depthFactor));
+                    const depthOpacity = !pt.active
+                        ? 0.24
+                        : isSelected || isHover
+                        ? 1
+                        : pt.isOutlier
+                        ? 0.88
+                        : nPts >= 200
+                        ? Math.max(0.58, Math.min(0.84, 0.48 + persp * 0.3))
+                        : Math.max(0.7, Math.min(0.92, 0.55 + persp * 0.32));
 
                     return (
                         <circle
-                            key={`pt3d-${pt.id}`}
+                            key={`pt3d-${pt.id}-${idx}`}
                             cx={sx}
                             cy={sy}
-                            r={isHover ? r + 1.5 : r}
+                            r={isHover ? r + 1.6 : r}
                             fill={pt.color}
                             fillOpacity={depthOpacity}
-                            stroke={isSelected ? '#ffffff' : (pt.isOutlier ? '#ffe4e6' : 'rgba(248, 250, 252, 0.7)')}
-                            strokeWidth={isSelected ? 2.2 : (pt.isOutlier ? 1.4 : 0.9)}
+                            stroke={
+                                isSelected
+                                    ? '#ffffff'
+                                    : isHover
+                                    ? '#e2e8f0'
+                                    : pt.isOutlier
+                                    ? 'rgba(15, 23, 42, 0.9)'
+                                    : 'rgba(4, 13, 26, 0.78)'
+                            }
+                            strokeWidth={isSelected ? 2 : isHover ? 1.4 : 0.65}
                             className="cursor-pointer"
                             onPointerEnter={() => {
                                 if (!isDragging) {
@@ -910,6 +958,25 @@ const Pca3DPlot: React.FC<Pca3DPlotProps> = ({
                                     onSelectPoint(pt.id);
                                 }
                             }}
+                        />
+                    );
+                })}
+
+                {/* Aristas frontales sutiles para mantener la referencia espacial del cubo */}
+                {frontEdges.map((edge, idx) => {
+                    const pa = project(edge.start);
+                    const pb = project(edge.end);
+                    return (
+                        <line
+                            key={`front-edge-${idx}`}
+                            x1={pa.sx}
+                            y1={pa.sy}
+                            x2={pb.sx}
+                            y2={pb.sy}
+                            stroke="rgba(100, 116, 139, 0.24)"
+                            strokeWidth={0.9}
+                            strokeDasharray="3 3"
+                            className="pointer-events-none"
                         />
                     );
                 })}

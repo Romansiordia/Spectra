@@ -179,3 +179,39 @@ export interface SpectralDiagnostic {
     rationale: string;
     combinations: RecommendedCombination[];
 }
+
+export type RedundancyMode = 'nh_threshold' | 'quota';
+export type RedundancySampleStatus = 'representative' | 'redundant' | 'inactive';
+
+export interface RedundancySampleItem {
+    id: string | number;
+    pc1: number;
+    pc2: number;
+    pc3: number;
+    gh: number;
+    analyticalValue?: number;
+    active: boolean;
+    status: RedundancySampleStatus;
+    representativeId?: string | number;
+    nhToRepresentative?: number;
+    nearestNeighborNh?: number;
+    clusterSize: number;
+}
+
+export interface RedundancyAnalysisResult {
+    mode: RedundancyMode;
+    nhThreshold: number;
+    targetQuota: number;
+    componentsUsed: number;
+    maxAvailableComponents: number;
+    varianceCapturedPct: number;
+    varianceByComponent: number[];
+    activeCount: number;
+    representativeCount: number;
+    redundantCount: number;
+    reductionPct: number;
+    maxNhToRep: number;
+    meanNhToRep: number;
+    items: RedundancySampleItem[];
+}
+

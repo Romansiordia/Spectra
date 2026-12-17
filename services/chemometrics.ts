@@ -1,5 +1,18 @@
 
-import { PreprocessingStep, Sample, ModelResults, OptimizationResult, PcaScorePoint, PcaAnalysisModel, RobpcaSampleType, SpectralDiagnostic, RecommendedCombination } from '../types';
+import {
+    PreprocessingStep,
+    Sample,
+    ModelResults,
+    OptimizationResult,
+    PcaScorePoint,
+    PcaAnalysisModel,
+    RobpcaSampleType,
+    SpectralDiagnostic,
+    RecommendedCombination,
+    RedundancyMode,
+    RedundancyAnalysisResult,
+    RedundancySampleItem
+} from '../types';
 import { Matrix, inverse, solve } from 'ml-matrix';
 
 // ===============================================
@@ -1861,3 +1874,468 @@ export function runMiniDiviner(activeSamples: Sample[]): DivinerResultItem[] {
     allResults.sort((a, b) => a.secv - b.secv);
     return allResults;
 }
+
+// ===============================================
+// SELECCIÓN DE MUESTRAS REPRESENTATIVAS Y REDUNDANCIA (WinISI SELECT NH / CUPO EXACTO)
+// ===============================================
+
+export interface RedundancyPcaSpace {
+    sampleIds: (string | number)[];
+    sampleActive: boolean[];
+    analyticalValues: number[];
+    activeIndices: number[];
+    scores: number[][]; // [sampleIdx][pcIdx] para todas las muestras proyectadas sobre PCA activo
+    lambda: number[]; // Varianza de cada PC sobre muestras activas
+    varianceExplained: number[];
+    cumulativeVariance: number[];
+    maxComponents: number;
+}
+
+export function prepareRedundancyPcaSpace(
+    samples: Sample[],
+    preprocessingSteps: PreprocessingStep[] = [],
+    maxComponentsLimit: number = 8
+): RedundancyPcaSpace | null {
+    const activeIndices: number[] = [];
+    samples.forEach((s, idx) => {
+        if (s.active) activeIndices.push(idx);
+    });
+
+    const nActive = activeIndices.length;
+    if (nActive < 3) return null;
+
+    const minLength = samples.reduce((min, s) => Math.min(min, s.values.length), Infinity);
+    if (minLength === 0 || !isFinite(minLength)) return null;
+
+    const activeSamples = activeIndices.map(idx => samples[idx]);
+
+    let referenceSpectrum: number[] | undefined = undefined;
+    if (preprocessingSteps.some(s => s.method === 'msc')) {
+        referenceSpectrum = new Array(minLength).fill(0);
+        activeSamples.forEach(s => {
+            for (let j = 0; j < minLength; j++) {
+                referenceSpectrum![j] += s.values[j];
+            }
+        });
+        referenceSpectrum = referenceSpectrum.map(v => v / nActive);
+    }
+
+    const X_all_proc = samples.map(s => {
+        const spec = s.values.slice(0, minLength);
+        return preprocessingSteps.length > 0
+            ? applyPreprocessingLogic(spec, preprocessingSteps, referenceSpectrum)
+            : spec;
+    });
+
+    const X_active_proc = activeIndices.map(idx => X_all_proc[idx]);
+    const M = minLength;
+    const A = Math.min(maxComponentsLimit, nActive - 1, M);
+    if (A < 1) return null;
+
+    const X_act = new Matrix(X_active_proc);
+    const meanVec = X_act.mean('column');
+    const X_centered = X_act.clone();
+    for (let i = 0; i < nActive; i++) {
+        for (let j = 0; j < M; j++) {
+            X_centered.set(i, j, X_centered.get(i, j) - meanVec[j]);
+        }
+    }
+
+    let totalVariance = 0;
+    for (let i = 0; i < nActive; i++) {
+        for (let j = 0; j < M; j++) {
+            const v = X_centered.get(i, j);
+            totalVariance += v * v;
+        }
+    }
+    if (totalVariance <= 1e-12) totalVariance = 1;
+
+    let X_res = X_centered.clone();
+    const P: number[][] = Array.from({ length: M }, () => new Array(A).fill(0));
+    const T_active: number[][] = Array.from({ length: nActive }, () => new Array(A).fill(0));
+    const varianceExplained: number[] = [];
+
+    for (let a = 0; a < A; a++) {
+        let maxColIdx = 0;
+        let maxVar = -1;
+        for (let j = 0; j < Math.min(M, 20); j++) {
+            let colSum = 0;
+            for (let i = 0; i < nActive; i++) colSum += Math.abs(X_res.get(i, j));
+            if (colSum > maxVar) {
+                maxVar = colSum;
+                maxColIdx = j;
+            }
+        }
+
+        let t = X_res.getColumnVector(maxColIdx);
+        let p = new Matrix(M, 1);
+
+        for (let iter = 0; iter < 45; iter++) {
+            const t_sq = t.transpose().mmul(t).get(0, 0);
+            if (t_sq < 1e-12) break;
+
+            p = X_res.transpose().mmul(t).div(t_sq);
+            const p_norm = p.norm('frobenius');
+            if (p_norm < 1e-12) break;
+            p.div(p_norm);
+
+            const t_new = X_res.mmul(p);
+            let diff = 0;
+            for (let i = 0; i < nActive; i++) {
+                const d = t_new.get(i, 0) - t.get(i, 0);
+                diff += d * d;
+            }
+            t = t_new;
+            if (diff < 1e-9) break;
+        }
+
+        const t_sq = t.transpose().mmul(t).get(0, 0);
+        for (let i = 0; i < nActive; i++) T_active[i][a] = t.get(i, 0);
+        for (let j = 0; j < M; j++) P[j][a] = p.get(j, 0);
+
+        const pct = (t_sq / totalVariance) * 100;
+        varianceExplained.push(isFinite(pct) ? pct : 0);
+
+        const outer = t.mmul(p.transpose());
+        X_res = X_res.sub(outer);
+    }
+
+    const cumulativeVariance: number[] = [];
+    let acc = 0;
+    for (const v of varianceExplained) {
+        acc += v;
+        cumulativeVariance.push(Math.min(100, acc));
+    }
+
+    const lambda: number[] = [];
+    for (let a = 0; a < A; a++) {
+        let sumSq = 0;
+        for (let i = 0; i < nActive; i++) sumSq += T_active[i][a] * T_active[i][a];
+        const s2 = sumSq / Math.max(1, nActive - 1);
+        lambda.push(s2 > 1e-9 ? s2 : 1e-9);
+    }
+
+    // Proyectar todas las muestras (activas e inactivas) sobre los loadings P
+    const scores: number[][] = X_all_proc.map(spec => {
+        const rowScores = new Array(A).fill(0);
+        for (let a = 0; a < A; a++) {
+            let dot = 0;
+            for (let j = 0; j < M; j++) {
+                dot += (spec[j] - meanVec[j]) * P[j][a];
+            }
+            rowScores[a] = dot;
+        }
+        return rowScores;
+    });
+
+    return {
+        sampleIds: samples.map(s => s.id),
+        sampleActive: samples.map(s => s.active),
+        analyticalValues: samples.map(s => s.analyticalValue),
+        activeIndices,
+        scores,
+        lambda,
+        varianceExplained,
+        cumulativeVariance,
+        maxComponents: A
+    };
+}
+
+export function evaluateSpectralRedundancy(
+    space: RedundancyPcaSpace,
+    options: {
+        mode: RedundancyMode;
+        nhThreshold: number;
+        targetQuota: number;
+        componentsMode: 'auto' | 'manual';
+        manualComponents: number;
+    }
+): RedundancyAnalysisResult {
+    const { mode, nhThreshold, targetQuota, componentsMode, manualComponents } = options;
+    const nActive = space.activeIndices.length;
+
+    // Elegir número de PCs: en modo auto, mínimo >= 2 PCs que cubra >= 99% de varianza
+    let componentsUsed = Math.min(space.maxComponents, Math.max(1, manualComponents));
+    if (componentsMode === 'auto') {
+        const idx99 = space.cumulativeVariance.findIndex((c, idx) => idx >= 1 && c >= 99.0);
+        componentsUsed = idx99 !== -1 ? idx99 + 1 : space.maxComponents;
+    }
+    componentsUsed = Math.max(1, Math.min(space.maxComponents, componentsUsed));
+
+    const invStd = new Float64Array(componentsUsed);
+    for (let a = 0; a < componentsUsed; a++) {
+        invStd[a] = 1 / Math.sqrt(Math.max(1e-9, space.lambda[a]));
+    }
+
+    // Coordenadas estandarizadas Z para muestras activas
+    const Z = space.activeIndices.map(origIdx => {
+        const sc = space.scores[origIdx];
+        const z = new Float64Array(componentsUsed);
+        for (let a = 0; a < componentsUsed; a++) {
+            z[a] = sc[a] * invStd[a];
+        }
+        return z;
+    });
+
+    const ghActive = new Float64Array(nActive);
+    for (let i = 0; i < nActive; i++) {
+        let sumSq = 0;
+        const zi = Z[i];
+        for (let a = 0; a < componentsUsed; a++) {
+            sumSq += zi[a] * zi[a];
+        }
+        ghActive[i] = Math.sqrt(sumSq / componentsUsed);
+    }
+
+    // Matriz de distancias NH por pares (nActive <= ~1000 en flujo habitual)
+    const nhDist = new Float64Array(nActive * nActive);
+    const nearestNeighborNh = new Float64Array(nActive);
+    nearestNeighborNh.fill(Infinity);
+
+    const invA = 1 / componentsUsed;
+    for (let i = 0; i < nActive; i++) {
+        const zi = Z[i];
+        for (let j = i + 1; j < nActive; j++) {
+            const zj = Z[j];
+            let sumSq = 0;
+            for (let a = 0; a < componentsUsed; a++) {
+                const d = zi[a] - zj[a];
+                sumSq += d * d;
+            }
+            const nh = Math.sqrt(sumSq * invA);
+            nhDist[i * nActive + j] = nh;
+            nhDist[j * nActive + i] = nh;
+            if (nh < nearestNeighborNh[i]) nearestNeighborNh[i] = nh;
+            if (nh < nearestNeighborNh[j]) nearestNeighborNh[j] = nh;
+        }
+    }
+
+    const isRep = new Uint8Array(nActive);
+
+    if (mode === 'nh_threshold') {
+        // Algoritmo clásico WinISI SELECT (Cobertura de vecindario por NH)
+        const eliminated = new Uint8Array(nActive);
+        let remaining = nActive;
+
+        while (remaining > 0) {
+            let bestIdx = -1;
+            let bestNeighbors = -1;
+            let bestAvgDist = Infinity;
+            let bestGh = Infinity;
+
+            for (let i = 0; i < nActive; i++) {
+                if (eliminated[i]) continue;
+                let count = 0;
+                let distSum = 0;
+                const rowOffset = i * nActive;
+                for (let j = 0; j < nActive; j++) {
+                    if (eliminated[j] || i === j) continue;
+                    const d = nhDist[rowOffset + j];
+                    if (d < nhThreshold) {
+                        count++;
+                        distSum += d;
+                    }
+                }
+                const avgDist = count > 0 ? distSum / count : 0;
+                const gh = ghActive[i];
+
+                if (
+                    count > bestNeighbors ||
+                    (count === bestNeighbors && avgDist < bestAvgDist - 1e-9) ||
+                    (count === bestNeighbors && Math.abs(avgDist - bestAvgDist) <= 1e-9 && gh < bestGh)
+                ) {
+                    bestIdx = i;
+                    bestNeighbors = count;
+                    bestAvgDist = avgDist;
+                    bestGh = gh;
+                }
+            }
+
+            if (bestIdx === -1) break;
+
+            isRep[bestIdx] = 1;
+            eliminated[bestIdx] = 1;
+            remaining--;
+
+            const rowOffset = bestIdx * nActive;
+            for (let j = 0; j < nActive; j++) {
+                if (!eliminated[j] && nhDist[rowOffset + j] < nhThreshold) {
+                    eliminated[j] = 1;
+                    remaining--;
+                }
+            }
+        }
+    } else {
+        // Modo Cupo Exacto: Selección Kennard-Stone sobre distancia NH en espacio PCA
+        const clampedQuota = Math.max(1, Math.min(nActive, Math.round(targetQuota)));
+        if (clampedQuota >= nActive) {
+            isRep.fill(1);
+        } else {
+            // 1. Anclar en la muestra más cercana al centroide espectral (menor GH)
+            let firstIdx = 0;
+            let minGh = ghActive[0];
+            for (let i = 1; i < nActive; i++) {
+                if (ghActive[i] < minGh) {
+                    minGh = ghActive[i];
+                    firstIdx = i;
+                }
+            }
+
+            isRep[firstIdx] = 1;
+            const minDistToSelected = new Float64Array(nActive);
+            for (let j = 0; j < nActive; j++) {
+                minDistToSelected[j] = nhDist[firstIdx * nActive + j];
+            }
+
+            // 2. Añadir iterativamente la muestra más alejada (máximo min-NH) hasta cubrir K
+            for (let step = 1; step < clampedQuota; step++) {
+                let furthestIdx = -1;
+                let maxDist = -1;
+                for (let j = 0; j < nActive; j++) {
+                    if (isRep[j]) continue;
+                    if (minDistToSelected[j] > maxDist) {
+                        maxDist = minDistToSelected[j];
+                        furthestIdx = j;
+                    }
+                }
+                if (furthestIdx === -1) break;
+                isRep[furthestIdx] = 1;
+
+                const rowOffset = furthestIdx * nActive;
+                for (let j = 0; j < nActive; j++) {
+                    if (isRep[j]) continue;
+                    const d = nhDist[rowOffset + j];
+                    if (d < minDistToSelected[j]) {
+                        minDistToSelected[j] = d;
+                    }
+                }
+            }
+        }
+    }
+
+    // Asignar cada muestra redundante a su representante más cercano por NH
+    const repIndices: number[] = [];
+    for (let i = 0; i < nActive; i++) {
+        if (isRep[i]) repIndices.push(i);
+    }
+
+    const nearestRepIdx = new Int32Array(nActive);
+    const nhToRep = new Float64Array(nActive);
+    const clusterSize = new Int32Array(nActive);
+
+    for (let i = 0; i < nActive; i++) {
+        if (isRep[i]) {
+            nearestRepIdx[i] = i;
+            nhToRep[i] = 0;
+            clusterSize[i] += 1;
+        } else {
+            let bestRep = repIndices[0];
+            let minD = Infinity;
+            const rowOffset = i * nActive;
+            for (let r = 0; r < repIndices.length; r++) {
+                const candidateRep = repIndices[r];
+                const d = nhDist[rowOffset + candidateRep];
+                if (d < minD) {
+                    minD = d;
+                    bestRep = candidateRep;
+                }
+            }
+            nearestRepIdx[i] = bestRep;
+            nhToRep[i] = minD;
+            clusterSize[bestRep] += 1;
+        }
+    }
+
+    const activePosByOrigIdx = new Map<number, number>();
+    space.activeIndices.forEach((origIdx, activePos) => {
+        activePosByOrigIdx.set(origIdx, activePos);
+    });
+
+    let maxNhToRep = 0;
+    let sumNhToRep = 0;
+    let redundantCount = 0;
+
+    const items: RedundancySampleItem[] = space.sampleIds.map((id, origIdx) => {
+        const sc = space.scores[origIdx];
+        const pc1 = sc[0] ?? 0;
+        const pc2 = sc[1] ?? 0;
+        const pc3 = sc[2] ?? 0;
+        const isActive = space.sampleActive[origIdx];
+        const activePos = activePosByOrigIdx.get(origIdx);
+
+        if (!isActive || activePos === undefined) {
+            return {
+                id,
+                pc1,
+                pc2,
+                pc3,
+                gh: 0,
+                analyticalValue: space.analyticalValues[origIdx],
+                active: false,
+                status: 'inactive',
+                clusterSize: 0
+            };
+        }
+
+        const repFlag = isRep[activePos] === 1;
+        if (repFlag) {
+            return {
+                id,
+                pc1,
+                pc2,
+                pc3,
+                gh: Number(ghActive[activePos].toFixed(3)),
+                analyticalValue: space.analyticalValues[origIdx],
+                active: true,
+                status: 'representative',
+                nhToRepresentative: 0,
+                nearestNeighborNh: Number((isFinite(nearestNeighborNh[activePos]) ? nearestNeighborNh[activePos] : 0).toFixed(3)),
+                clusterSize: clusterSize[activePos]
+            };
+        }
+
+        const repActivePos = nearestRepIdx[activePos];
+        const repOrigIdx = space.activeIndices[repActivePos];
+        const dist = nhToRep[activePos];
+        if (dist > maxNhToRep) maxNhToRep = dist;
+        sumNhToRep += dist;
+        redundantCount++;
+
+        return {
+            id,
+            pc1,
+            pc2,
+            pc3,
+            gh: Number(ghActive[activePos].toFixed(3)),
+            analyticalValue: space.analyticalValues[origIdx],
+            active: true,
+            status: 'redundant',
+            representativeId: space.sampleIds[repOrigIdx],
+            nhToRepresentative: Number(dist.toFixed(3)),
+            nearestNeighborNh: Number((isFinite(nearestNeighborNh[activePos]) ? nearestNeighborNh[activePos] : 0).toFixed(3)),
+            clusterSize: 0
+        };
+    });
+
+    const representativeCount = repIndices.length;
+    const reductionPct = nActive > 0 ? (redundantCount / nActive) * 100 : 0;
+    const meanNhToRep = redundantCount > 0 ? sumNhToRep / redundantCount : 0;
+
+    return {
+        mode,
+        nhThreshold,
+        targetQuota: Math.max(1, Math.min(nActive, Math.round(targetQuota))),
+        componentsUsed,
+        maxAvailableComponents: space.maxComponents,
+        varianceCapturedPct: Number((space.cumulativeVariance[componentsUsed - 1] ?? 0).toFixed(2)),
+        varianceByComponent: space.varianceExplained,
+        activeCount: nActive,
+        representativeCount,
+        redundantCount,
+        reductionPct: Number(reductionPct.toFixed(1)),
+        maxNhToRep: Number(maxNhToRep.toFixed(3)),
+        meanNhToRep: Number(meanNhToRep.toFixed(3)),
+        items
+    };
+}
+

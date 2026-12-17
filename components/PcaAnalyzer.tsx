@@ -6,13 +6,25 @@ import {
 import { 
     Activity, AlertTriangle, CheckCircle2, XCircle, Filter, 
     Trash2, RotateCcw, ShieldAlert, Sparkles, SlidersHorizontal, 
-    Info, Eye, Layers, Compass, HelpCircle, Target, ArrowRight, ShieldCheck, Box
+    Info, Eye, Layers, Compass, HelpCircle, Target, ArrowRight, ShieldCheck, Box,
+    Download, GitMerge
 } from 'lucide-react';
 import Card from './Card';
 import Button from './Button';
 import Pca3DPlot, { Pca3DPoint } from './Pca3DPlot';
-import { Sample, PreprocessingStep, PcaAnalysisModel, PcaScorePoint, RobpcaSampleType } from '../types';
-import { runComprehensivePca } from '../services/chemometrics';
+import {
+    Sample,
+    PreprocessingStep,
+    PcaAnalysisModel,
+    PcaScorePoint,
+    RobpcaSampleType,
+    RedundancyMode
+} from '../types';
+import {
+    runComprehensivePca,
+    prepareRedundancyPcaSpace,
+    evaluateSpectralRedundancy
+} from '../services/chemometrics';
 
 interface PcaAnalyzerProps {
     samples: Sample[];
@@ -24,7 +36,7 @@ interface PcaAnalyzerProps {
     analyticalProperty?: string;
 }
 
-export type PcaChartTab = 'scores' | 'scores3d' | 'robpca' | 'lof' | 'influence' | 'variance';
+export type PcaChartTab = 'scores' | 'scores3d' | 'robpca' | 'lof' | 'influence' | 'variance' | 'redundancy';
 
 const PcaAnalyzer: React.FC<PcaAnalyzerProps> = ({
     samples,
@@ -42,11 +54,48 @@ const PcaAnalyzer: React.FC<PcaAnalyzerProps> = ({
     const [selectedPoint, setSelectedPoint] = useState<PcaScorePoint | null>(null);
     const [outlierFilterTab, setOutlierFilterTab] = useState<'all' | 'robpca_critical' | 'lof' | 'good_leverage'>('all');
 
+    // Estado para detección de redundancia espectral (WinISI SELECT NH / Cupo Exacto)
+    const activeSamplesCount = useMemo(() => samples.filter(s => s.active).length, [samples]);
+    const [redundancyMode, setRedundancyMode] = useState<RedundancyMode>('nh_threshold');
+    const [nhThreshold, setNhThreshold] = useState<number>(0.6);
+    const [targetQuota, setTargetQuota] = useState<number>(60);
+    const [redundancyPcsMode, setRedundancyPcsMode] = useState<'auto' | 'manual'>('auto');
+    const [redundancyManualPcs, setRedundancyManualPcs] = useState<number>(4);
+    const [redundancyTableFilter, setRedundancyTableFilter] = useState<'all' | 'representative' | 'redundant'>('all');
+
+    const clampedTargetQuota = useMemo(() => {
+        if (activeSamplesCount <= 1) return 1;
+        return Math.max(2, Math.min(activeSamplesCount, targetQuota));
+    }, [activeSamplesCount, targetQuota]);
+
     // Calcular modelo de PCA con ROBPCA y LOF en tiempo real
     const pcaModel: PcaAnalysisModel | null = useMemo(() => {
         if (samples.length < 3) return null;
         return runComprehensivePca(samples, preprocessingSteps, 3);
     }, [samples, preprocessingSteps]);
+
+    // Espacio PCA dedicado (hasta 8 PCs sobre muestras activas) calculado solo al abrir la pestaña Redundancia
+    const redundancyPcaSpace = useMemo(() => {
+        if (activeTab !== 'redundancy' || activeSamplesCount < 3) return null;
+        return prepareRedundancyPcaSpace(samples, preprocessingSteps, 8);
+    }, [activeTab, activeSamplesCount, samples, preprocessingSteps]);
+
+    const redundancyResult = useMemo(() => {
+        if (!redundancyPcaSpace) return null;
+        return evaluateSpectralRedundancy(redundancyPcaSpace, {
+            mode: redundancyMode,
+            nhThreshold,
+            targetQuota: clampedTargetQuota,
+            componentsMode: redundancyPcsMode,
+            manualComponents: redundancyManualPcs
+        });
+    }, [redundancyPcaSpace, redundancyMode, nhThreshold, clampedTargetQuota, redundancyPcsMode, redundancyManualPcs]);
+
+    const redundancyChartData = useMemo(() => {
+        if (!redundancyResult) return [];
+        const order: Record<string, number> = { inactive: 0, redundant: 1, representative: 2 };
+        return [...redundancyResult.items].sort((a, b) => (order[a.status] ?? 0) - (order[b.status] ?? 0));
+    }, [redundancyResult]);
 
     // 1. Datos para el gráfico de dispersión de Scores 2D clásico
     const scoresChartData = useMemo(() => {
@@ -263,6 +312,62 @@ const PcaAnalyzer: React.FC<PcaAnalyzerProps> = ({
         if (idx !== -1) {
             onToggleSample(idx);
         }
+    };
+
+    // Acciones del módulo Redundancia (WinISI SELECT NH / Cupo Exacto)
+    const handleExcludeRedundantSamples = () => {
+        if (!redundancyResult) return;
+        const redundantIds = redundancyResult.items
+            .filter(item => item.status === 'redundant')
+            .map(item => item.id);
+        if (redundantIds.length > 0) {
+            onExcludeOutliers(redundantIds);
+        }
+    };
+
+    const handleExportRepresentativesCSV = () => {
+        if (!redundancyResult) return;
+        const reps = redundancyResult.items.filter(item => item.status === 'representative');
+        if (reps.length === 0) return;
+
+        const propHeader = (analyticalProperty || 'Propiedad').replace(/[,;\r\n]+/g, ' ').trim();
+        const header = [
+            'ID_Muestra',
+            'Estado_Seleccion',
+            'Muestras_Representadas',
+            'NH_Vecino_Mas_Cercano',
+            'GH_Centroide',
+            'PC1',
+            'PC2',
+            'PC3',
+            propHeader
+        ].join(',');
+
+        const rows = reps.map(r => {
+            const safeId = `"${String(r.id).replace(/"/g, '""')}"`;
+            return [
+                safeId,
+                'REPRESENTATIVA',
+                r.clusterSize,
+                (r.nearestNeighborNh ?? 0).toFixed(3),
+                r.gh.toFixed(3),
+                r.pc1.toFixed(4),
+                r.pc2.toFixed(4),
+                r.pc3.toFixed(4),
+                r.analyticalValue ?? 0
+            ].join(',');
+        });
+
+        const csvContent = '\uFEFF' + [header, ...rows].join('\n');
+        const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement('a');
+        link.href = url;
+        link.setAttribute('download', `muestras_representativas_SELECT_${reps.length}.csv`);
+        document.body.appendChild(link);
+        link.click();
+        document.body.removeChild(link);
+        URL.revokeObjectURL(url);
     };
 
     if (samples.length < 3) {
@@ -533,6 +638,18 @@ const PcaAnalyzer: React.FC<PcaAnalyzerProps> = ({
                                 >
                                     Varianza
                                 </button>
+                                <button
+                                    onClick={() => setActiveTab('redundancy')}
+                                    className={`px-3 py-1.5 text-xs font-bold rounded-lg transition-all flex items-center gap-1.5 cursor-pointer ${
+                                        activeTab === 'redundancy' 
+                                            ? 'bg-cyan-400 text-slate-950 font-black shadow' 
+                                            : 'text-slate-300 hover:text-white bg-ui-dark border border-cyan-500/25'
+                                    }`}
+                                    title="Detectar muestras redundantes (WinISI SELECT NH) o seleccionar un cupo exacto para laboratorio"
+                                >
+                                    <GitMerge className="w-3.5 h-3.5" />
+                                    Redundancia (SELECT NH)
+                                </button>
                             </div>
 
                             {(activeTab === 'scores' || activeTab === 'scores3d') && (
@@ -586,6 +703,202 @@ const PcaAnalyzer: React.FC<PcaAnalyzerProps> = ({
                                 </div>
                             )}
                         </div>
+
+                        {/* PANEL DE CONTROLES PARA REDUNDANCIA (SELECT NH / CUPO EXACTO) */}
+                        {activeTab === 'redundancy' && (
+                            <div className="mb-4 space-y-3">
+                                <div className="p-3.5 rounded-xl bg-ui-dark border border-ui-border space-y-3">
+                                    <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                                        {/* Selector de modo */}
+                                        <div className="flex items-center gap-1 bg-ui-darkest p-1 rounded-lg border border-ui-border w-fit">
+                                            <button
+                                                type="button"
+                                                onClick={() => setRedundancyMode('nh_threshold')}
+                                                className={`px-2.5 py-1.5 rounded-md text-xs font-bold transition-colors cursor-pointer ${
+                                                    redundancyMode === 'nh_threshold'
+                                                        ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                                                        : 'text-slate-400 hover:text-white'
+                                                }`}
+                                            >
+                                                Umbral SELECT (NH)
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setRedundancyMode('quota')}
+                                                className={`px-2.5 py-1.5 rounded-md text-xs font-bold transition-colors cursor-pointer ${
+                                                    redundancyMode === 'quota'
+                                                        ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/40'
+                                                        : 'text-slate-400 hover:text-white'
+                                                }`}
+                                            >
+                                                Cupo Exacto (Laboratorio)
+                                            </button>
+                                        </div>
+
+                                        {/* Control de PCs para el cálculo de NH */}
+                                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                                            <span className="text-slate-400 font-medium">Espacio PCA:</span>
+                                            <select
+                                                value={redundancyPcsMode === 'auto' ? 'auto' : String(redundancyManualPcs)}
+                                                onChange={(e) => {
+                                                    if (e.target.value === 'auto') {
+                                                        setRedundancyPcsMode('auto');
+                                                    } else {
+                                                        setRedundancyPcsMode('manual');
+                                                        setRedundancyManualPcs(Number(e.target.value));
+                                                    }
+                                                }}
+                                                className="bg-ui-darkest border border-ui-border rounded-md px-2 py-1 text-slate-200 text-xs"
+                                            >
+                                                <option value="auto">
+                                                    Auto (≥99% Var{redundancyResult ? ` · ${redundancyResult.componentsUsed} PCs` : ''})
+                                                </option>
+                                                {Array.from({ length: Math.max(2, redundancyResult?.maxAvailableComponents ?? 8) }, (_, idx) => idx + 1)
+                                                    .filter(pc => pc >= 2)
+                                                    .map(pc => (
+                                                        <option key={pc} value={pc}>
+                                                            {pc} PCs ({(redundancyPcaSpace?.cumulativeVariance[pc - 1] ?? 0).toFixed(1)}% var)
+                                                        </option>
+                                                    ))}
+                                            </select>
+                                        </div>
+                                    </div>
+
+                                    {redundancyMode === 'nh_threshold' ? (
+                                        <div className="flex flex-col sm:flex-row sm:items-center gap-3 pt-2 border-t border-ui-border/60">
+                                            <div className="flex-1">
+                                                <div className="flex items-center justify-between text-xs mb-1">
+                                                    <span className="text-slate-300 font-semibold">
+                                                        Radio de Vecindad Mahalanobis (NH):
+                                                    </span>
+                                                    <span className="font-mono font-bold text-cyan-300 bg-cyan-500/10 border border-cyan-500/30 px-2 py-0.5 rounded">
+                                                        NH &lt; {nhThreshold.toFixed(2)}
+                                                    </span>
+                                                </div>
+                                                <input
+                                                    type="range"
+                                                    min={0.10}
+                                                    max={2.00}
+                                                    step={0.05}
+                                                    value={nhThreshold}
+                                                    onChange={(e) => setNhThreshold(parseFloat(e.target.value))}
+                                                    className="w-full accent-cyan-400 cursor-pointer"
+                                                />
+                                            </div>
+                                            <div className="flex items-center gap-1.5 shrink-0">
+                                                {[
+                                                    { label: '0.30 Estricto', val: 0.3 },
+                                                    { label: '0.60 WinISI', val: 0.6 },
+                                                    { label: '1.00 Amplio', val: 1.0 }
+                                                ].map(preset => (
+                                                    <button
+                                                        key={preset.val}
+                                                        type="button"
+                                                        onClick={() => setNhThreshold(preset.val)}
+                                                        className={`px-2 py-1 rounded text-[10px] font-bold border transition-colors cursor-pointer ${
+                                                            Math.abs(nhThreshold - preset.val) < 0.01
+                                                                ? 'bg-cyan-500/20 text-cyan-300 border-cyan-500/40'
+                                                                : 'bg-ui-darkest text-slate-400 border-ui-border hover:text-white'
+                                                        }`}
+                                                    >
+                                                        {preset.label}
+                                                    </button>
+                                                ))}
+                                            </div>
+                                        </div>
+                                    ) : (
+                                        <div className="flex flex-col sm:flex-row sm:items-center gap-3 pt-2 border-t border-ui-border/60">
+                                            <div className="flex-1">
+                                                <div className="flex items-center justify-between text-xs mb-1">
+                                                    <span className="text-slate-300 font-semibold">
+                                                        Muestras objetivo para análisis químico (K):
+                                                    </span>
+                                                    <span className="font-mono text-[11px] text-slate-400">
+                                                        Radio máx. cubierto: <strong className="text-cyan-300">NH ≤ {redundancyResult?.maxNhToRep.toFixed(2) ?? '0.00'}</strong>
+                                                    </span>
+                                                </div>
+                                                <input
+                                                    type="range"
+                                                    min={2}
+                                                    max={Math.max(2, activeSamplesCount)}
+                                                    step={1}
+                                                    value={clampedTargetQuota}
+                                                    onChange={(e) => setTargetQuota(Number(e.target.value))}
+                                                    className="w-full accent-cyan-400 cursor-pointer"
+                                                />
+                                            </div>
+                                            <div className="flex items-center gap-2 shrink-0">
+                                                <input
+                                                    type="number"
+                                                    min={2}
+                                                    max={Math.max(2, activeSamplesCount)}
+                                                    value={clampedTargetQuota}
+                                                    onChange={(e) => setTargetQuota(Math.max(2, Number(e.target.value) || 2))}
+                                                    className="w-20 bg-ui-darkest border border-ui-border rounded-md px-2.5 py-1 text-xs font-mono font-bold text-cyan-300 text-center"
+                                                />
+                                                <span className="text-[11px] text-slate-400">/ {activeSamplesCount} activas</span>
+                                            </div>
+                                        </div>
+                                    )}
+                                </div>
+
+                                {/* Tarjetas KPI de Redundancia y Botones de Acción */}
+                                {redundancyResult && (
+                                    <div className="flex flex-col md:flex-row items-stretch md:items-center justify-between gap-3">
+                                        <div className="grid grid-cols-3 gap-2 flex-1">
+                                            <div className="bg-ui-darkest border border-emerald-500/30 rounded-lg px-3 py-2">
+                                                <div className="text-[10px] uppercase font-bold text-slate-400">Representativas</div>
+                                                <div className="text-lg font-black text-emerald-400 font-mono">
+                                                    {redundancyResult.representativeCount}
+                                                    <span className="text-[10px] font-normal text-slate-400 ml-1">conservar</span>
+                                                </div>
+                                            </div>
+                                            <div className="bg-ui-darkest border border-amber-500/30 rounded-lg px-3 py-2">
+                                                <div className="text-[10px] uppercase font-bold text-slate-400">Redundantes</div>
+                                                <div className="text-lg font-black text-amber-400 font-mono">
+                                                    {redundancyResult.redundantCount}
+                                                    <span className="text-[10px] font-normal text-slate-400 ml-1">clones</span>
+                                                </div>
+                                            </div>
+                                            <div className="bg-ui-darkest border border-cyan-500/30 rounded-lg px-3 py-2">
+                                                <div className="text-[10px] uppercase font-bold text-slate-400">Reducción / Var.</div>
+                                                <div className="text-lg font-black text-cyan-300 font-mono">
+                                                    {redundancyResult.reductionPct.toFixed(1)}%
+                                                    <span className="text-[10px] font-normal text-slate-400 ml-1">· {redundancyResult.varianceCapturedPct.toFixed(0)}%</span>
+                                                </div>
+                                            </div>
+                                        </div>
+
+                                        <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                            <Button
+                                                type="button"
+                                                variant="secondary"
+                                                size="sm"
+                                                disabled={redundancyResult.redundantCount === 0}
+                                                onClick={handleExcludeRedundantSamples}
+                                                className="text-xs font-bold border-amber-500/40 text-amber-300 hover:bg-amber-500/20 flex items-center gap-1.5"
+                                                title="Desactiva las muestras redundantes (reversible en cualquier momento con Reactivar Todas)"
+                                            >
+                                                <Trash2 className="w-3.5 h-3.5" />
+                                                Desactivar {redundancyResult.redundantCount} Redundantes
+                                            </Button>
+                                            <Button
+                                                type="button"
+                                                variant="primary"
+                                                size="sm"
+                                                disabled={redundancyResult.representativeCount === 0}
+                                                onClick={handleExportRepresentativesCSV}
+                                                className="text-xs font-bold flex items-center gap-1.5"
+                                                title="Descargar lista CSV de muestras representativas para enviar a química húmeda"
+                                            >
+                                                <Download className="w-3.5 h-3.5" />
+                                                Exportar Lista Lab ({redundancyResult.representativeCount})
+                                            </Button>
+                                        </div>
+                                    </div>
+                                )}
+                            </div>
+                        )}
 
                         {/* RENDERIZADO DEL GRÁFICO ACTIVO */}
                         <div className={`${activeTab === 'scores3d' ? 'h-[450px]' : 'h-96'} w-full relative`}>
@@ -979,11 +1292,249 @@ const PcaAnalyzer: React.FC<PcaAnalyzerProps> = ({
                                     </BarChart>
                                 </ResponsiveContainer>
                             )}
+                            {/* TAB 6: REDUNDANCIA ESPECTRAL (WinISI SELECT NH / CUPO EXACTO) */}
+                            {activeTab === 'redundancy' && (
+                                redundancyResult ? (
+                                    <ResponsiveContainer width="100%" height="100%">
+                                        <ScatterChart margin={{ top: 20, right: 20, bottom: 20, left: 20 }}>
+                                            <CartesianGrid strokeDasharray="3 3" stroke="#334155" opacity={0.5} />
+                                            <XAxis
+                                                type="number"
+                                                dataKey="pc1"
+                                                name="PC 1"
+                                                stroke="#94a3b8"
+                                                tick={{ fill: '#94a3b8', fontSize: 11 }}
+                                                label={{
+                                                    value: `PC 1 (${(redundancyResult.varianceByComponent[0] ?? 0).toFixed(1)}% Varianza · Base ${redundancyResult.componentsUsed} PCs)`,
+                                                    position: 'insideBottom',
+                                                    offset: -10,
+                                                    fill: '#94a3b8',
+                                                    fontSize: 12
+                                                }}
+                                            />
+                                            <YAxis
+                                                type="number"
+                                                dataKey="pc2"
+                                                name="PC 2"
+                                                stroke="#94a3b8"
+                                                tick={{ fill: '#94a3b8', fontSize: 11 }}
+                                                label={{
+                                                    value: `PC 2 (${(redundancyResult.varianceByComponent[1] ?? 0).toFixed(1)}% Varianza)`,
+                                                    angle: -90,
+                                                    position: 'insideLeft',
+                                                    fill: '#94a3b8',
+                                                    fontSize: 12
+                                                }}
+                                            />
+                                            <ReferenceLine x={0} stroke="#475569" strokeDasharray="2 2" />
+                                            <ReferenceLine y={0} stroke="#475569" strokeDasharray="2 2" />
+                                            <Tooltip
+                                                cursor={{ strokeDasharray: '3 3' }}
+                                                content={({ active, payload }) => {
+                                                    if (active && payload && payload.length) {
+                                                        const d = payload[0].payload as any;
+                                                        return (
+                                                            <div className="bg-slate-900 border border-slate-700 p-3 rounded-lg shadow-xl text-xs text-slate-200 min-w-56">
+                                                                <div className="font-bold text-slate-100 flex items-center justify-between gap-2 mb-1.5">
+                                                                    <span className="font-mono">ID: {d.id}</span>
+                                                                    <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                                                                        d.status === 'representative'
+                                                                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35'
+                                                                            : d.status === 'redundant'
+                                                                            ? 'bg-amber-500/15 text-amber-300 border-amber-500/35'
+                                                                            : 'bg-slate-700 text-slate-400 border-slate-600'
+                                                                    }`}>
+                                                                        {d.status === 'representative'
+                                                                            ? 'REPRESENTATIVA'
+                                                                            : d.status === 'redundant'
+                                                                            ? 'REDUNDANTE'
+                                                                            : 'INACTIVA'}
+                                                                    </span>
+                                                                </div>
+                                                                {d.status === 'representative' && (
+                                                                    <>
+                                                                        <div className="text-emerald-300">
+                                                                            Cubre vecindario de <span className="font-mono font-bold">{d.clusterSize}</span> muestra(s)
+                                                                        </div>
+                                                                        <div className="text-slate-400">
+                                                                            Vecino más cercano (1-NN): <span className="font-mono text-slate-200">NH = {d.nearestNeighborNh}</span>
+                                                                        </div>
+                                                                    </>
+                                                                )}
+                                                                {d.status === 'redundant' && (
+                                                                    <>
+                                                                        <div className="text-amber-300">
+                                                                            Equivalente a: <span className="font-mono font-bold text-white">{d.representativeId}</span>
+                                                                        </div>
+                                                                        <div className="text-slate-400">
+                                                                            Distancia al representante: <span className="font-mono text-cyan-300 font-bold">NH = {d.nhToRepresentative}</span>
+                                                                        </div>
+                                                                    </>
+                                                                )}
+                                                                <div className="text-slate-400 mt-1">
+                                                                    GH: <span className="font-mono text-slate-200">{d.gh}</span> | PC1: <span className="font-mono text-slate-200">{Number(d.pc1).toFixed(3)}</span>
+                                                                </div>
+                                                            </div>
+                                                        );
+                                                    }
+                                                    return null;
+                                                }}
+                                            />
+                                            <Scatter
+                                                data={redundancyChartData}
+                                                onClick={(e) => {
+                                                    if (e && e.payload) {
+                                                        const pt = pcaModel.scores.find(s => s.id === e.payload.id);
+                                                        if (pt) setSelectedPoint(pt);
+                                                    }
+                                                }}
+                                            >
+                                                {redundancyChartData.map((entry, index) => {
+                                                    const isSelected = entry.id === selectedPoint?.id;
+                                                    const fill =
+                                                        entry.status === 'representative'
+                                                            ? '#10b981'
+                                                            : entry.status === 'redundant'
+                                                            ? '#f59e0b'
+                                                            : '#64748b';
+                                                    const opacity =
+                                                        entry.status === 'representative'
+                                                            ? 0.95
+                                                            : entry.status === 'redundant'
+                                                            ? 0.45
+                                                            : 0.25;
+                                                    return (
+                                                        <Cell
+                                                            key={`cell-red-${index}`}
+                                                            fill={fill}
+                                                            fillOpacity={opacity}
+                                                            stroke={isSelected ? '#ffffff' : entry.status === 'representative' ? '#a7f3d0' : '#0f172a'}
+                                                            strokeWidth={isSelected ? 2 : entry.status === 'representative' ? 1.1 : 0.7}
+                                                            r={isSelected ? 8 : entry.status === 'representative' ? 6 : 4}
+                                                            className="cursor-pointer transition-all"
+                                                        />
+                                                    );
+                                                })}
+                                            </Scatter>
+                                        </ScatterChart>
+                                    </ResponsiveContainer>
+                                ) : (
+                                    <div className="h-full flex items-center justify-center text-xs text-slate-400">
+                                        Se requieren al menos 3 muestras activas para evaluar redundancia espectral.
+                                    </div>
+                                )
+                            )}
                         </div>
+
+                        {/* Tabla compacta de equivalencias dentro de la pestaña Redundancia */}
+                        {activeTab === 'redundancy' && redundancyResult && (
+                            <div className="mt-4 pt-3 border-t border-ui-border">
+                                <div className="flex flex-wrap items-center justify-between gap-2 mb-2.5">
+                                    <span className="text-xs font-bold text-slate-200">
+                                        Detalle de Selección y Equivalencias ({redundancyResult.activeCount} activas)
+                                    </span>
+                                    <div className="flex items-center gap-1 text-[10px]">
+                                        {[
+                                            { id: 'all', label: `Todas (${redundancyResult.activeCount})` },
+                                            { id: 'representative', label: `Representativas (${redundancyResult.representativeCount})` },
+                                            { id: 'redundant', label: `Redundantes (${redundancyResult.redundantCount})` }
+                                        ].map(tab => (
+                                            <button
+                                                key={tab.id}
+                                                type="button"
+                                                onClick={() => setRedundancyTableFilter(tab.id as any)}
+                                                className={`px-2 py-1 rounded font-bold cursor-pointer ${
+                                                    redundancyTableFilter === tab.id
+                                                        ? 'bg-cyan-500/20 text-cyan-300 border border-cyan-500/35'
+                                                        : 'bg-ui-dark text-slate-400 hover:text-white'
+                                                }`}
+                                            >
+                                                {tab.label}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+                                <div className="max-h-52 overflow-y-auto rounded-lg border border-ui-border bg-ui-darkest">
+                                    <table className="w-full text-left text-[11px]">
+                                        <thead className="sticky top-0 bg-ui-dark text-slate-400 uppercase text-[10px] border-b border-ui-border">
+                                            <tr>
+                                                <th className="px-3 py-2">Muestra</th>
+                                                <th className="px-3 py-2">Estado</th>
+                                                <th className="px-3 py-2">Representante / Grupo</th>
+                                                <th className="px-3 py-2 text-right">NH</th>
+                                                <th className="px-3 py-2 text-right">GH</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-ui-border/50">
+                                            {redundancyResult.items
+                                                .filter(it => {
+                                                    if (it.status === 'inactive') return false;
+                                                    if (redundancyTableFilter === 'all') return true;
+                                                    return it.status === redundancyTableFilter;
+                                                })
+                                                .map(it => (
+                                                    <tr
+                                                        key={it.id}
+                                                        onClick={() => {
+                                                            const pt = pcaModel.scores.find(s => s.id === it.id);
+                                                            if (pt) setSelectedPoint(pt);
+                                                        }}
+                                                        className={`cursor-pointer hover:bg-slate-800/60 ${
+                                                            selectedPoint?.id === it.id ? 'bg-slate-800/90' : ''
+                                                        }`}
+                                                    >
+                                                        <td className="px-3 py-1.5 font-mono font-bold text-slate-100">{it.id}</td>
+                                                        <td className="px-3 py-1.5">
+                                                            <span className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                                                                it.status === 'representative'
+                                                                    ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30'
+                                                                    : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                                                            }`}>
+                                                                {it.status === 'representative' ? 'Representativa' : 'Redundante'}
+                                                            </span>
+                                                        </td>
+                                                        <td className="px-3 py-1.5 text-slate-300 font-mono">
+                                                            {it.status === 'representative'
+                                                                ? `Líder (${it.clusterSize} muestra${it.clusterSize > 1 ? 's' : ''})`
+                                                                : `→ ${it.representativeId}`}
+                                                        </td>
+                                                        <td className="px-3 py-1.5 text-right font-mono text-cyan-300">
+                                                            {it.status === 'representative'
+                                                                ? `1-NN: ${(it.nearestNeighborNh ?? 0).toFixed(2)}`
+                                                                : (it.nhToRepresentative ?? 0).toFixed(2)}
+                                                        </td>
+                                                        <td className="px-3 py-1.5 text-right font-mono text-slate-300">{it.gh.toFixed(2)}</td>
+                                                    </tr>
+                                                ))}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        )}
 
                         {/* Leyenda y Notas Técnicas según el gráfico activo */}
                         <div className="flex flex-wrap items-center justify-between gap-4 mt-3 pt-3 border-t border-ui-border text-xs text-slate-400">
-                            {activeTab === 'robpca' ? (
+                            {activeTab === 'redundancy' ? (
+                                <div className="flex flex-wrap items-center justify-between gap-4 w-full">
+                                    <div className="flex items-center gap-4 flex-wrap">
+                                        <div className="flex items-center gap-1.5">
+                                            <span className="h-3 w-3 rounded-full bg-[#10b981] border border-emerald-200"></span>
+                                            <span className="text-emerald-300 font-semibold">Representativa (Enviar a Lab / Conservar)</span>
+                                        </div>
+                                        <div className="flex items-center gap-1.5">
+                                            <span className="h-3 w-3 rounded-full bg-[#f59e0b] opacity-60"></span>
+                                            <span className="text-amber-300">Redundante (Espectralmente cubierta)</span>
+                                        </div>
+                                        <div className="flex items-center gap-1.5">
+                                            <span className="h-3 w-3 rounded-full bg-[#64748b] opacity-50"></span>
+                                            <span>Excluida previamente</span>
+                                        </div>
+                                    </div>
+                                    <div className="text-[11px] text-slate-500 italic">
+                                        * Ejecute siempre sobre espectros del mismo instrumento y preprocesamiento (NH basado en PCA).
+                                    </div>
+                                </div>
+                            ) : activeTab === 'robpca' ? (
                                 <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 w-full">
                                     <div className="flex items-center gap-2">
                                         <span className="h-3 w-3 rounded-full bg-[#10b981] inline-block shrink-0"></span>
